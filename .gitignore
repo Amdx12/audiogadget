@@ -1,7 +1,9 @@
 build/
 sdkconfig
+sdkconfig.old
 managed_components/
 dependencies.lock
+
 
 # Prerequisites
 *.d
@@ -58,3 +60,4 @@ dkms.conf
 
 # debug information files
 *.dwo
+sdkconfig.old
