@@ -1,6 +1,8 @@
 /*
- * USB + Bluetooth Audio Speaker на ESP32-S3 + PCM5102A
- * Автоматическое переключение между USB и Bluetooth
+ * USB Audio Speaker на ESP32-S3 + PCM5102A + VHM-314
+ * - USB Audio через TinyUSB (компонент usb_device_uac)
+ * - USB MUTE управляет GPIO9 (XMT на PCM5102A)
+ * - Отслеживание светодиода VHM-314 через GPIO10 (с фильтром от мигания)
  */
 
 #include <stdio.h>
@@ -9,52 +11,54 @@
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
 #include "driver/i2s_std.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "usb_device_uac.h"
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_bt_device.h"
-#include "esp_a2dp_api.h"
-#include "esp_gap_bt_api.h"
 
-static const char *TAG = "AUDIO_SPK";
+static const char *TAG = "USB_SPK";
 
 // ============================================================
-// Конфигурация I2S
+// Конфигурация пинов
 // ============================================================
-#define I2S_BCK_PIN     GPIO_NUM_4
-#define I2S_WS_PIN      GPIO_NUM_5
-#define I2S_DOUT_PIN    GPIO_NUM_6
+#define I2S_BCK_PIN         GPIO_NUM_4
+#define I2S_WS_PIN          GPIO_NUM_5
+#define I2S_DOUT_PIN        GPIO_NUM_6
+#define PCM_MUTE_PIN        GPIO_NUM_9   // XMT на PCM5102A
+#define BT_LED_PIN          GPIO_NUM_10  // LED на VHM-314
 
-#define SAMPLE_RATE     48000
-#define BITS_PER_SAMPLE 16
-#define NUM_CHANNELS    2
-#define FRAME_SIZE      ((BITS_PER_SAMPLE / 8) * NUM_CHANNELS)
+#define SAMPLE_RATE         48000
+#define BITS_PER_SAMPLE     16
+#define NUM_CHANNELS        2
+#define FRAME_SIZE          ((BITS_PER_SAMPLE / 8) * NUM_CHANNELS)
 
-// ============================================================
-// Ring buffers для каждого источника
-// ============================================================
-#define RINGBUF_SIZE    (SAMPLE_RATE * 8 * NUM_CHANNELS / 10) // ~76 KB
-static RingbufHandle_t usb_ringbuf = NULL;
-static RingbufHandle_t bt_ringbuf = NULL;
-
+#define RINGBUF_SIZE        (SAMPLE_RATE * 8 * NUM_CHANNELS / 10)
+static RingbufHandle_t audio_ringbuf = NULL;
 static i2s_chan_handle_t tx_chan = NULL;
 
-// ============================================================
-// Переключатель источников
-// ============================================================
-typedef enum {
-    SOURCE_USB = 0,
-    SOURCE_BT
-} audio_source_t;
-
-static audio_source_t active_source = SOURCE_USB;
-static bool bt_connected = false;
-
-// Буфер для конвертации
 #define MAX_USB_PACKET_FRAMES  100
 static int32_t convert_buf[MAX_USB_PACKET_FRAMES * 2];
+
+// ============================================================
+// Состояния системы
+// ============================================================
+static bool usb_muted = false;
+static bool bt_connected = false;
+
+// ============================================================
+// Обновление состояния пина XMT
+// ============================================================
+static void update_pcm_mute_pin(void) {
+    bool should_mute = usb_muted || bt_connected;
+    
+    if (should_mute) {
+        gpio_set_level(PCM_MUTE_PIN, 0);  // LOW = Mute
+        ESP_LOGI(TAG, "GPIO9 → LOW (mute: usb=%d, bt=%d)", usb_muted, bt_connected);
+    } else {
+        gpio_set_level(PCM_MUTE_PIN, 1);  // HIGH = Unmute
+        ESP_LOGI(TAG, "GPIO9 → HIGH (unmute: usb=%d, bt=%d)", usb_muted, bt_connected);
+    }
+}
 
 // ============================================================
 // Задача вывода аудио на I2S
@@ -63,24 +67,16 @@ static void i2s_output_task(void *arg) {
     uint8_t silence[512] = {0};
     size_t bytes_written = 0;
     
-    ESP_LOGI(TAG, "I2S output task started");
-    
     while (1) {
         size_t item_size = 0;
-        uint8_t *item = NULL;
-        
-        // Выбираем активный ring buffer
-        RingbufHandle_t active_ringbuf = (active_source == SOURCE_BT) ? bt_ringbuf : usb_ringbuf;
-        
-        if (active_ringbuf != NULL) {
-            item = (uint8_t *)xRingbufferReceive(active_ringbuf, &item_size, pdMS_TO_TICKS(10));
-        }
+        uint8_t *item = (uint8_t *)xRingbufferReceive(
+            audio_ringbuf, &item_size, pdMS_TO_TICKS(10)
+        );
         
         if (item != NULL) {
             i2s_channel_write(tx_chan, item, item_size, &bytes_written, pdMS_TO_TICKS(100));
-            vRingbufferReturnItem(active_ringbuf, item);
+            vRingbufferReturnItem(audio_ringbuf, item);
         } else {
-            // Нет данных - отправляем тишину
             i2s_channel_write(tx_chan, silence, sizeof(silence), &bytes_written, pdMS_TO_TICKS(10));
         }
         
@@ -121,10 +117,10 @@ static void i2s_init(void) {
 }
 
 // ============================================================
-// USB Audio Callbacks
+// USB UAC Callbacks
 // ============================================================
 static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx) {
-    if (usb_ringbuf == NULL || len == 0) return ESP_FAIL;
+    if (audio_ringbuf == NULL || len == 0) return ESP_FAIL;
     
     size_t num_frames = len / FRAME_SIZE;
     if (num_frames > MAX_USB_PACKET_FRAMES) num_frames = MAX_USB_PACKET_FRAMES;
@@ -136,7 +132,9 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx) {
     }
     
     size_t out_bytes = num_frames * 2 * sizeof(int32_t);
-    xRingbufferSend(usb_ringbuf, convert_buf, out_bytes, 0);
+    if (xRingbufferSend(audio_ringbuf, convert_buf, out_bytes, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Ring buffer overflow");
+    }
     
     return ESP_OK;
 }
@@ -148,139 +146,79 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
 }
 
 static void uac_set_mute_cb(uint32_t mute, void *cb_ctx) {
-    ESP_LOGI(TAG, "USB Mute %s", mute ? "ON" : "OFF");
+    usb_muted = (mute != 0);
+    ESP_LOGI(TAG, "USB MUTE %s", usb_muted ? "ON" : "OFF");
+    update_pcm_mute_pin();
 }
 
 static void uac_set_volume_cb(uint32_t volume, void *cb_ctx) {
-    ESP_LOGI(TAG, "USB Volume: %lu", (unsigned long)volume);
+    ESP_LOGI(TAG, "Volume changed to %lu", (unsigned long)volume);
 }
 
 // ============================================================
-// Bluetooth A2DP Sink Callbacks
+// Задача мониторинга светодиода VHM-314 (с умным фильтром)
 // ============================================================
-
-// GAP callback (события подключения/отключения)
-static void bt_gap_event_handler(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
-    switch (event) {
-        case ESP_BT_GAP_AUTH_CMPL_EVT:
-            if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
-                ESP_LOGI(TAG, "BT authentication success");
-            }
-            break;
-        case ESP_BT_GAP_CFM_REQ_EVT:
-            ESP_LOGI(TAG, "BT CFM request");
-            esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
-            break;
-        default:
-            break;
-    }
-}
-
-// A2DP callback (получение аудио-данных)
-static void bt_a2dp_sink_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
-    switch (event) {
-        case ESP_A2D_CONNECTION_STATE_EVT: {
-            esp_a2d_connection_state_t state = param->conn_stat.state;
-            
-            if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-                ESP_LOGI(TAG, "Bluetooth connected!");
-                bt_connected = true;
-                active_source = SOURCE_BT;  // Переключаемся на BT
-                ESP_LOGI(TAG, "Switched to Bluetooth source");
-            } 
-            else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-                ESP_LOGI(TAG, "Bluetooth disconnected!");
-                bt_connected = false;
-                active_source = SOURCE_USB;  // Возвращаемся к USB
-                ESP_LOGI(TAG, "Switched to USB source");
-            }
-            break;
+static void bt_led_monitor_task(void *arg) {
+    uint32_t high_time_ms = 0;
+    uint32_t low_time_ms = 0;
+    
+    while (1) {
+        int pin_level = gpio_get_level(BT_LED_PIN);
+        
+        if (pin_level == 1) {
+            high_time_ms += 100;
+            low_time_ms = 0;
+        } else {
+            low_time_ms += 100;
+            high_time_ms = 0;
         }
-        case ESP_A2D_AUDIO_STATE_EVT:
-            if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
-                ESP_LOGI(TAG, "BT audio stream started");
-            } else if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_STOPPED) {
-                ESP_LOGI(TAG, "BT audio stream stopped");
-            }
-            break;
-        default:
-            break;
+        
+        // Подключение: сигнал HIGH стабильно более 1.5 сек
+        if (!bt_connected && high_time_ms > 1500) {
+            bt_connected = true;
+            ESP_LOGI(TAG, "BT CONNECTED (LED stable HIGH > 1.5s)");
+            update_pcm_mute_pin();
+        }
+        // Отключение: сигнал LOW стабильно более 2.5 сек
+        else if (bt_connected && low_time_ms > 2500) {
+            bt_connected = false;
+            ESP_LOGI(TAG, "BT DISCONNECTED (LED stable LOW > 2.5s)");
+            update_pcm_mute_pin();
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
-}
-
-// A2DP data callback (приём аудио-данных)
-static void bt_a2dp_data_callback(const uint8_t *data, uint32_t len) {
-    if (bt_ringbuf == NULL || len == 0) return;
-    
-    // A2DP присылает 16-bit PCM, конвертируем в 32-bit слоты
-    size_t num_frames = len / FRAME_SIZE;
-    if (num_frames > MAX_USB_PACKET_FRAMES) num_frames = MAX_USB_PACKET_FRAMES;
-    
-    int16_t *in = (int16_t *)data;
-    for (size_t i = 0; i < num_frames; i++) {
-        convert_buf[i * 2] = ((int32_t)in[i * 2]) << 16;
-        convert_buf[i * 2 + 1] = ((int32_t)in[i * 2 + 1]) << 16;
-    }
-    
-    size_t out_bytes = num_frames * 2 * sizeof(int32_t);
-    xRingbufferSend(bt_ringbuf, convert_buf, out_bytes, 0);
-}
-
-// ============================================================
-// Инициализация Bluetooth
-// ============================================================
-static void bt_init(void) {
-    ESP_LOGI(TAG, "Initializing Bluetooth...");
-    
-    // Release classic BT memory if not needed (but we need it for A2DP)
-    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
-    
-    // Init BT controller
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
-    
-    // Init Bluedroid
-    ESP_ERROR_CHECK(esp_bluedroid_init());
-    ESP_ERROR_CHECK(esp_bluedroid_enable());
-    
-    // Register GAP callback
-    ESP_ERROR_CHECK(esp_bt_gap_register_callback(bt_gap_event_handler));
-    
-    // Init A2DP Sink
-    ESP_ERROR_CHECK(esp_a2d_register_callback(bt_a2dp_sink_callback));
-    ESP_ERROR_CHECK(esp_a2d_sink_register_data_callback(bt_a2dp_data_callback));
-    ESP_ERROR_CHECK(esp_a2d_sink_init());
-    
-    // Set device name
-    esp_bt_dev_set_device_name("ESP32-S3 Audio");
-    
-    // Make device discoverable
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-    
-    ESP_LOGI(TAG, "Bluetooth initialized. Device name: ESP32-S3 Audio");
 }
 
 // ============================================================
 // Главный вход
 // ============================================================
 void app_main(void) {
-    ESP_LOGI(TAG, "=== USB + Bluetooth Audio Speaker ===");
+    ESP_LOGI(TAG, "=== USB Audio Speaker with MUTE + BT LED ===");
     
-    // 1. Создаём ring buffers
-    usb_ringbuf = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
-    bt_ringbuf = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    // 1. Настройка GPIO9 (XMT) как выход, по умолчанию HIGH (звук есть)
+    gpio_reset_pin(PCM_MUTE_PIN);
+    gpio_set_direction(PCM_MUTE_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level(PCM_MUTE_PIN, 1);
     
-    if (!usb_ringbuf || !bt_ringbuf) {
-        ESP_LOGE(TAG, "Failed to create ring buffers");
+    // 2. Настройка GPIO10 (LED VHM-314) как вход
+    gpio_reset_pin(BT_LED_PIN);
+    gpio_set_direction(BT_LED_PIN, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(BT_LED_PIN, GPIO_PULLUP_ONLY);
+    
+    // 3. Создаём ring buffer
+    audio_ringbuf = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    if (!audio_ringbuf) {
+        ESP_LOGE(TAG, "Failed to create ring buffer");
         return;
     }
     
-    // 2. Инициализация I2S
+    // 4. Инициализация I2S
     i2s_init();
     
-    // 3. Инициализация USB Audio
+    // 5. Инициализация USB UAC
     uac_device_config_t uac_config = {
+        .skip_tinyusb_init = false,
         .output_cb = uac_output_cb,
         .input_cb = uac_input_cb,
         .set_mute_cb = uac_set_mute_cb,
@@ -288,15 +226,14 @@ void app_main(void) {
         .cb_ctx = NULL,
     };
     ESP_ERROR_CHECK(uac_device_init(&uac_config));
-    ESP_LOGI(TAG, "USB Audio initialized");
+    ESP_LOGI(TAG, "USB UAC device initialized");
     
-    // 4. Инициализация Bluetooth
-    bt_init();
-    
-    // 5. Запуск задачи вывода
+    // 6. Запуск задач
+    // ⭐ УВЕЛИЧЕН СТЕК: 2048 → 4096 байт (для логирования в update_pcm_mute_pin)
+    xTaskCreatePinnedToCore(bt_led_monitor_task, "bt_led", 4096, NULL, 4, NULL, 1);
     xTaskCreatePinnedToCore(i2s_output_task, "i2s_out", 4096, NULL, 5, NULL, 1);
     
     ESP_LOGI(TAG, "=== System ready ===");
-    ESP_LOGI(TAG, "Active source: USB");
-    ESP_LOGI(TAG, "Connect USB or pair Bluetooth to start");
+    ESP_LOGI(TAG, "GPIO9 (XMT): controlled by USB MUTE + BT LED");
+    ESP_LOGI(TAG, "GPIO10: monitoring VHM-314 LED");
 }
