@@ -1,8 +1,6 @@
 /*
  * USB Audio Speaker на ESP32-S3 + PCM5102A + VHM-314
- * - USB Audio через TinyUSB (компонент usb_device_uac)
- * - USB MUTE управляет GPIO9 (XMT на PCM5102A)
- * - Отслеживание светодиода VHM-314 через GPIO10 (с фильтром от мигания)
+ * Детектирование режима BT по периодам мигания LED через прерывания
  */
 
 #include <stdio.h>
@@ -10,10 +8,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
+#include "freertos/queue.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "usb_device_uac.h"
 
 static const char *TAG = "USB_SPK";
@@ -24,8 +24,8 @@ static const char *TAG = "USB_SPK";
 #define I2S_BCK_PIN         GPIO_NUM_4
 #define I2S_WS_PIN          GPIO_NUM_5
 #define I2S_DOUT_PIN        GPIO_NUM_6
-#define PCM_MUTE_PIN        GPIO_NUM_9   // XMT на PCM5102A
-#define BT_LED_PIN          GPIO_NUM_10  // LED на VHM-314
+#define PCM_MUTE_PIN        GPIO_NUM_9
+#define BT_LED_PIN          GPIO_NUM_10
 
 #define SAMPLE_RATE         48000
 #define BITS_PER_SAMPLE     16
@@ -43,20 +43,154 @@ static int32_t convert_buf[MAX_USB_PACKET_FRAMES * 2];
 // Состояния системы
 // ============================================================
 static bool usb_muted = false;
-static bool bt_connected = false;
+static bool bt_playing = false;
 
 // ============================================================
 // Обновление состояния пина XMT
 // ============================================================
 static void update_pcm_mute_pin(void) {
-    bool should_mute = usb_muted || bt_connected;
+    bool should_mute = usb_muted || bt_playing;
     
     if (should_mute) {
-        gpio_set_level(PCM_MUTE_PIN, 0);  // LOW = Mute
-        ESP_LOGI(TAG, "GPIO9 → LOW (mute: usb=%d, bt=%d)", usb_muted, bt_connected);
+        gpio_set_level(PCM_MUTE_PIN, 0);
+        ESP_LOGI(TAG, "GPIO9 → LOW (mute: usb=%d, bt_playing=%d)", usb_muted, bt_playing);
     } else {
-        gpio_set_level(PCM_MUTE_PIN, 1);  // HIGH = Unmute
-        ESP_LOGI(TAG, "GPIO9 → HIGH (unmute: usb=%d, bt=%d)", usb_muted, bt_connected);
+        gpio_set_level(PCM_MUTE_PIN, 1);
+        ESP_LOGI(TAG, "GPIO9 → HIGH (unmute: usb=%d, bt_playing=%d)", usb_muted, bt_playing);
+    }
+}
+
+// ============================================================
+// Пороги суммы периодов (3 цикла × период)
+// Быстрое мигание: 3 × 438 мс = 1314 мс → НЕ попадает
+// Медленное мигание: 3 × 1071 мс = 3213 мс → ПОПАДАЕТ
+// ============================================================
+#define PERIOD_SUM_MIN_MS   900    // Нижняя граница суммы (музыка)
+#define PERIOD_SUM_MAX_MS   2200   // Верхняя граница суммы (музыка)
+#define PERIOD_TIMEOUT_MS   1200   // Если нет прерываний дольше этого → BT не играет
+#define CYCLES_TO_ANALYZE   2      // Количество периодов для анализа
+
+// ============================================================
+// Данные для прерываний (volatile — доступ из ISR и задачи)
+// ============================================================
+static volatile int64_t last_rising_time_us = 0;
+static volatile int64_t last_event_time_us = 0;
+static volatile int64_t period_buffer[CYCLES_TO_ANALYZE];
+static volatile int period_count = 0;          // Количество накопленных измерений
+static volatile int buffer_index = 0;          // Скользящий индекс (0, 1, 2, 0, 1, 2, ...)
+static volatile int64_t period_sum_ms = 0;     // Сумма 3 последних периодов
+static volatile bool bt_playing_flag = false;  // Флаг из ISR: BT играет музыку
+static portMUX_TYPE led_spinlock = portMUX_INITIALIZER_UNLOCKED;
+
+// ============================================================
+// Обработчик прерывания GPIO (минимальный код!)
+// ============================================================
+static void IRAM_ATTR bt_led_isr_handler(void* arg) {
+    int pin_level = gpio_get_level(BT_LED_PIN);
+    
+    // Обрабатываем ТОЛЬКО rising edge (LOW → HIGH)
+    if (pin_level != 1) return;
+    
+    int64_t now = esp_timer_get_time();
+    
+    portENTER_CRITICAL_ISR(&led_spinlock);
+    
+    // Запоминаем время последнего события
+    last_event_time_us = now;
+    
+    // Считаем период между rising edge
+    if (last_rising_time_us != 0) {
+        int64_t period_ms = (now - last_rising_time_us) / 1000;
+        
+        // Записываем по скользящему индексу
+        period_buffer[buffer_index] = period_ms;
+        buffer_index = (buffer_index + 1) % CYCLES_TO_ANALYZE;
+        
+        // Увеличиваем счётчик (до максимума CYCLES_TO_ANALYZE)
+        if (period_count < CYCLES_TO_ANALYZE) {
+            period_count++;
+        }
+        
+        // Как только наберётся 3 измерения — считаем сумму и взводим/снимаем флаг
+        if (period_count >= CYCLES_TO_ANALYZE) {
+            period_sum_ms = period_buffer[0] + period_buffer[1];
+            if (period_sum_ms >= PERIOD_SUM_MIN_MS && period_sum_ms <= PERIOD_SUM_MAX_MS) {
+                bt_playing_flag = true;
+            } else {
+                bt_playing_flag = false;
+            }
+        }
+    }
+    
+    last_rising_time_us = now;
+    
+    portEXIT_CRITICAL_ISR(&led_spinlock);
+}
+
+// ============================================================
+// Задача мониторинга LED (обработка флага из ISR)
+// ============================================================
+static void bt_led_monitor_task(void *arg) {
+    bool last_bt_playing = false;  // Состояние на прошлом вызове
+    int64_t last_diag_log_time = 0;
+    
+    ESP_LOGI(TAG, "BT LED monitor task started");
+    
+    while (1) {
+        int64_t now = esp_timer_get_time();
+        
+        // Читаем volatile-переменные из ISR
+        portENTER_CRITICAL(&led_spinlock);
+        int count = period_count;
+        int idx = buffer_index;
+        bool flag = bt_playing_flag;
+        int64_t last_event = last_event_time_us;
+        int64_t sum = period_sum_ms;
+        int64_t periods[CYCLES_TO_ANALYZE];
+        for (int i = 0; i < CYCLES_TO_ANALYZE; i++) {
+            periods[i] = period_buffer[i];
+        }
+        portEXIT_CRITICAL(&led_spinlock);
+        
+        int64_t time_since_last_event_ms = (now - last_event) / 1000;
+        
+        // Отладка каждые 3 секунды
+        if (now - last_diag_log_time > 3000000) {
+            last_diag_log_time = now;
+            ESP_LOGI(TAG, "DIAG: count=%d idx=%d sum=%lld flag=%d last=%d time_since=%lld ms",
+                     count, idx, sum, flag, last_bt_playing, time_since_last_event_ms);
+        }
+        
+        // Определяем текущее состояние BT
+        bool current_bt_playing = false;
+        
+        if (count < CYCLES_TO_ANALYZE) {
+            // Не накопили 3 измерения → BT ещё не передаёт звук
+            current_bt_playing = false;
+        } else if (time_since_last_event_ms > PERIOD_TIMEOUT_MS) {
+            // Давно не было прерываний → BT не играет
+            current_bt_playing = false;
+        } else {
+            // ≥ 3 измерений → смотрим на флаг из прерывания
+            current_bt_playing = flag;
+        }
+        
+        // Переключаем режим ТОЛЬКО если флаг изменился
+        if (current_bt_playing != last_bt_playing) {
+            bt_playing = current_bt_playing;
+            last_bt_playing = current_bt_playing;
+            
+            if (bt_playing) {
+                ESP_LOGI(TAG, "★ BT PLAYING (sum=%lld ms, periods=[%lld,%lld,%lld])",
+                         sum, periods[0], periods[1], periods[2]);
+            } else {
+                ESP_LOGI(TAG, "★ BT NOT PLAYING (count=%d, sum=%lld, time_since=%lld ms)",
+                         count, sum, time_since_last_event_ms);
+            }
+            update_pcm_mute_pin();
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -117,6 +251,31 @@ static void i2s_init(void) {
 }
 
 // ============================================================
+// Инициализация GPIO с прерываниями
+// ============================================================
+static void bt_led_gpio_init(void) {
+    ESP_LOGI(TAG, "Initializing BT LED GPIO with interrupts...");
+    
+    // Настройка пина как вход
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << BT_LED_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_ANYEDGE,  // Прерывание по обоим фронтам
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    
+    // Установка ISR сервиса
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    
+    // Регистрация обработчика прерывания
+    ESP_ERROR_CHECK(gpio_isr_handler_add(BT_LED_PIN, bt_led_isr_handler, NULL));
+    
+    ESP_LOGI(TAG, "BT LED GPIO initialized with ANYEDGE interrupts");
+}
+
+// ============================================================
 // USB UAC Callbacks
 // ============================================================
 static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx) {
@@ -156,55 +315,18 @@ static void uac_set_volume_cb(uint32_t volume, void *cb_ctx) {
 }
 
 // ============================================================
-// Задача мониторинга светодиода VHM-314 (с умным фильтром)
-// ============================================================
-static void bt_led_monitor_task(void *arg) {
-    uint32_t high_time_ms = 0;
-    uint32_t low_time_ms = 0;
-    
-    while (1) {
-        int pin_level = gpio_get_level(BT_LED_PIN);
-        
-        if (pin_level == 1) {
-            high_time_ms += 100;
-            low_time_ms = 0;
-        } else {
-            low_time_ms += 100;
-            high_time_ms = 0;
-        }
-        
-        // Подключение: сигнал HIGH стабильно более 1.5 сек
-        if (!bt_connected && high_time_ms > 1500) {
-            bt_connected = true;
-            ESP_LOGI(TAG, "BT CONNECTED (LED stable HIGH > 1.5s)");
-            update_pcm_mute_pin();
-        }
-        // Отключение: сигнал LOW стабильно более 2.5 сек
-        else if (bt_connected && low_time_ms > 2500) {
-            bt_connected = false;
-            ESP_LOGI(TAG, "BT DISCONNECTED (LED stable LOW > 2.5s)");
-            update_pcm_mute_pin();
-        }
-        
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-}
-
-// ============================================================
 // Главный вход
 // ============================================================
 void app_main(void) {
-    ESP_LOGI(TAG, "=== USB Audio Speaker with MUTE + BT LED ===");
+    ESP_LOGI(TAG, "=== USB Audio Speaker with MUTE + BT LED (ISR) ===");
     
-    // 1. Настройка GPIO9 (XMT) как выход, по умолчанию HIGH (звук есть)
+    // 1. Настройка GPIO9 (XMT)
     gpio_reset_pin(PCM_MUTE_PIN);
     gpio_set_direction(PCM_MUTE_PIN, GPIO_MODE_OUTPUT);
     gpio_set_level(PCM_MUTE_PIN, 1);
     
-    // 2. Настройка GPIO10 (LED VHM-314) как вход
-    gpio_reset_pin(BT_LED_PIN);
-    gpio_set_direction(BT_LED_PIN, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(BT_LED_PIN, GPIO_PULLUP_ONLY);
+    // 2. Инициализация GPIO10 с прерываниями
+    bt_led_gpio_init();
     
     // 3. Создаём ring buffer
     audio_ringbuf = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
@@ -229,11 +351,10 @@ void app_main(void) {
     ESP_LOGI(TAG, "USB UAC device initialized");
     
     // 6. Запуск задач
-    // ⭐ УВЕЛИЧЕН СТЕК: 2048 → 4096 байт (для логирования в update_pcm_mute_pin)
     xTaskCreatePinnedToCore(bt_led_monitor_task, "bt_led", 4096, NULL, 4, NULL, 1);
     xTaskCreatePinnedToCore(i2s_output_task, "i2s_out", 4096, NULL, 5, NULL, 1);
     
     ESP_LOGI(TAG, "=== System ready ===");
-    ESP_LOGI(TAG, "GPIO9 (XMT): controlled by USB MUTE + BT LED");
-    ESP_LOGI(TAG, "GPIO10: monitoring VHM-314 LED");
+    ESP_LOGI(TAG, "Period sum thresholds: music=%d-%d ms (3 cycles)",
+             PERIOD_SUM_MIN_MS, PERIOD_SUM_MAX_MS);
 }
