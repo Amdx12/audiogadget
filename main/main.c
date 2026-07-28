@@ -132,7 +132,6 @@ static void IRAM_ATTR bt_led_isr_handler(void* arg) {
 // ============================================================
 static void bt_led_monitor_task(void *arg) {
     bool last_bt_playing = false;  // Состояние на прошлом вызове
-    int64_t last_diag_log_time = 0;
     
     ESP_LOGI(TAG, "BT LED monitor task started");
     
@@ -142,7 +141,6 @@ static void bt_led_monitor_task(void *arg) {
         // Читаем volatile-переменные из ISR
         portENTER_CRITICAL(&led_spinlock);
         int count = period_count;
-        int idx = buffer_index;
         bool flag = bt_playing_flag;
         int64_t last_event = last_event_time_us;
         int64_t sum = period_sum_ms;
@@ -153,13 +151,6 @@ static void bt_led_monitor_task(void *arg) {
         portEXIT_CRITICAL(&led_spinlock);
         
         int64_t time_since_last_event_ms = (now - last_event) / 1000;
-        
-        // Отладка каждые 3 секунды
-        if (now - last_diag_log_time > 3000000) {
-            last_diag_log_time = now;
-            ESP_LOGI(TAG, "DIAG: count=%d idx=%d sum=%lld flag=%d last=%d time_since=%lld ms",
-                     count, idx, sum, flag, last_bt_playing, time_since_last_event_ms);
-        }
         
         // Определяем текущее состояние BT
         bool current_bt_playing = false;
